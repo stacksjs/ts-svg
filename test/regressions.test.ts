@@ -447,3 +447,22 @@ describe('bent open strokes preserve rail order', () => {
     expect(pixelAt(buf, 40, 45).a).toBe(0)
   })
 })
+
+describe('round line caps', () => {
+  it('rounds the start of an open line outwards, as it does the end', () => {
+    for (const d of ['M20 20L60 20', 'M60 20L20 20', 'M20 20L40 20L60 20', 'M20 60L60 20']) {
+      const fb = rasterize(parseSVG(`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><path d="${d}" fill="none" stroke="#000" stroke-width="16" stroke-linecap="round"/></svg>`))
+      const alpha = (x: number, y: number): number => fb.data[(y * fb.width + x) * 4 + 3]!
+      const ends = [...d.matchAll(/(\d+) (\d+)/g)].map(match => [Number(match[1]), Number(match[2])] as const)
+      const [start, end] = [ends[0]!, ends.at(-1)!]
+      const length = Math.hypot(end[0] - start[0], end[1] - start[1])
+      const [ux, uy] = [(end[0] - start[0]) / length, (end[1] - start[1]) / length]
+      for (const [x, y, away] of [[...start, -1], [...end, 1]] as const) {
+        // On the endpoint, and most of the way out along the cap.
+        expect(alpha(x, y)).toBe(255)
+        expect(alpha(Math.round(x + ux * 6 * away), Math.round(y + uy * 6 * away))).toBe(255)
+        expect(alpha(Math.round(x + ux * 11 * away), Math.round(y + uy * 11 * away))).toBe(0)
+      }
+    }
+  })
+})

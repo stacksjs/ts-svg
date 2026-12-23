@@ -618,7 +618,7 @@ function strokeOutline(poly: number[], st: StrokeStyle, closed: boolean): number
       const aRight = aLeft + Math.PI
       for (let i = arcSegs; i >= 0; i--) {
         const t = i / arcSegs
-        const a = aLeft - (aRight - aLeft) * t
+        const a = aLeft + (aRight - aLeft) * t
         trailingStart.push(cx + Math.cos(a) * half, cy + Math.sin(a) * half)
       }
     }
