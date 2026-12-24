@@ -3,12 +3,12 @@
  * rasterise into an RGBA framebuffer.
  */
 
-import type { BaseNode, FontResolver, ImageResolver, Matrix, RGBA, SVGDefs, SVGElementNode, SVGImage, SVGNode, SVGPath, SVGPolygon, SVGRect, SVGRoot, SVGText, SVGUse } from './types'
+import type { BaseNode, FontResolver, ImageResolver, Matrix, RGBA, SVGClipPath, SVGDefs, SVGElementNode, SVGImage, SVGNode, SVGPath, SVGPolygon, SVGRect, SVGRoot, SVGText, SVGUse } from './types'
 import { config } from './config'
 import { BLACK, parseColor } from './color'
 import { buildGradientPaint, parseUrlRef, polysBBox, type PaintContext } from './paint'
 import { flattenCommands, flattenCubic, parsePath } from './path'
-import { createFramebuffer, fillPolygons, strokePolylines, type Framebuffer, type Paint, type StrokeStyle } from './raster'
+import { createFramebuffer, fillPolygons, strokePolylines, type Framebuffer, type Paint, type PixelRect, type StrokeStyle } from './raster'
 import { IDENTITY, invertMatrix, multiply } from './transform'
 
 export interface RenderOptions {
@@ -34,6 +34,8 @@ export interface RenderOptions {
 
 interface RenderCtx {
   fb: Framebuffer
+  /** The pixels of `fb` that may be written. */
+  clip: PixelRect
   /** SVG-user-space → device-pixel transform (composed with element transforms). */
   rootTransform: Matrix
   tolerance: number
@@ -343,28 +345,32 @@ function shapeToPolylines(node: SVGElementNode, tolerance: number, resolver: Fon
   }
 }
 
-/** Composite `src` over `dest` (Porter-Duff). Same dimensions assumed. */
-function compositeOver(dest: Framebuffer, src: Framebuffer): void {
-  const dd = dest.data
-  const sd = src.data
-  const len = dd.length
-  for (let i = 0; i < len; i += 4) {
-    const sa = sd[i + 3]!
+/** Composite `src` over `dest` (Porter-Duff), with its top left corner at (`left`, `top`). It must fit. */
+function compositeOver(dest: Framebuffer, src: Framebuffer, left: number, top: number): void {
+  for (let row = 0; row < src.height; row++)
+    compositeRow(dest.data, ((row + top) * dest.width + left) * 4, src.data, row * src.width * 4, src.width * 4)
+}
+
+function compositeRow(dd: Uint8Array, to: number, sd: Uint8Array, from: number, length: number): void {
+  for (let at = 0; at < length; at += 4) {
+    const i = to + at
+    const j = from + at
+    const sa = sd[j + 3]!
     if (sa === 0) continue
     const da = dd[i + 3]!
     if (da === 0) {
       // Empty destination — straight copy.
-      dd[i] = sd[i]!
-      dd[i + 1] = sd[i + 1]!
-      dd[i + 2] = sd[i + 2]!
+      dd[i] = sd[j]!
+      dd[i + 1] = sd[j + 1]!
+      dd[i + 2] = sd[j + 2]!
       dd[i + 3] = sa
       continue
     }
     if (sa === 255) {
       // Opaque source — overwrites destination.
-      dd[i] = sd[i]!
-      dd[i + 1] = sd[i + 1]!
-      dd[i + 2] = sd[i + 2]!
+      dd[i] = sd[j]!
+      dd[i + 1] = sd[j + 1]!
+      dd[i + 2] = sd[j + 2]!
       dd[i + 3] = 255
       continue
     }
@@ -374,9 +380,9 @@ function compositeOver(dest: Framebuffer, src: Framebuffer): void {
     const oa = sav + dav * oneMinus
     if (oa === 0) continue
     const inv = 1 / oa
-    dd[i]     = ((sd[i]!     * sav + dd[i]!     * dav * oneMinus) * inv + 0.5) | 0
-    dd[i + 1] = ((sd[i + 1]! * sav + dd[i + 1]! * dav * oneMinus) * inv + 0.5) | 0
-    dd[i + 2] = ((sd[i + 2]! * sav + dd[i + 2]! * dav * oneMinus) * inv + 0.5) | 0
+    dd[i]     = ((sd[j]!     * sav + dd[i]!     * dav * oneMinus) * inv + 0.5) | 0
+    dd[i + 1] = ((sd[j + 1]! * sav + dd[i + 1]! * dav * oneMinus) * inv + 0.5) | 0
+    dd[i + 2] = ((sd[j + 2]! * sav + dd[i + 2]! * dav * oneMinus) * inv + 0.5) | 0
     dd[i + 3] = ((oa * 255) + 0.5) | 0
   }
 }
@@ -538,22 +544,15 @@ function renderNode(node: SVGNode, parentStyle: InheritedStyle, ctx: RenderCtx):
     return
   }
 
-  // <image>: bypass the polygon pipeline; sample the resolved RGBA buffer
-  // straight into the framebuffer with the appropriate transform.
-  if (node.tag === 'image') {
-    drawImage(node as SVGImage, style, ctx)
-    return
-  }
-
-  // Shape element: handle clip / mask the same way (offscreen if either is set).
+  // Shape or image: handle clip / mask the same way (offscreen if either is set).
   const clipId = parseUrlRef(style.clipPath ?? null)
   const maskId = parseUrlRef(style.mask ?? null)
   if (clipId || maskId) {
-    renderLayer(node, style, ctx, clipId, maskId)
+    renderLayer(node, style, ctx, clipId, maskId, style.opacity)
     return
   }
 
-  drawShape(node, style, ctx)
+  drawContents(node, style, ctx)
 }
 
 /**
@@ -611,12 +610,11 @@ function drawImage(node: SVGImage, style: InheritedStyle, ctx: RenderCtx): void 
   if (cdy3 < minPy) minPy = cdy3; if (cdy3 > maxPy) maxPy = cdy3
 
   const fbW = ctx.fb.width
-  const fbH = ctx.fb.height
   const fbData = ctx.fb.data
-  const x0 = Math.max(0, Math.floor(minPx))
-  const x1 = Math.min(fbW - 1, Math.ceil(maxPx))
-  const y0 = Math.max(0, Math.floor(minPy))
-  const y1 = Math.min(fbH - 1, Math.ceil(maxPy))
+  const x0 = Math.max(ctx.clip.x0, Math.floor(minPx))
+  const x1 = Math.min(ctx.clip.x1 - 1, Math.ceil(maxPx))
+  const y0 = Math.max(ctx.clip.y0, Math.floor(minPy))
+  const y1 = Math.min(ctx.clip.y1 - 1, Math.ceil(maxPy))
   const opacity = style.opacity * style.fillOpacity
 
   // Hoist inverse + image dims.
@@ -724,7 +722,7 @@ function drawShape(node: SVGNode, style: InheritedStyle, ctx: RenderCtx): void {
     const fillPaint = fillRef
       ? resolvePaint(fillRef, fillBase, ctx.defs, getBBox(), finalT)
       : fillBase
-    if (fillPaint) fillPolygons(ctx.fb, getDevPolys(), fillPaint, fillRule)
+    if (fillPaint) fillPolygons(ctx.fb, getDevPolys(), fillPaint, fillRule, ctx.clip)
   }
 
   const doStroke = (): void => {
@@ -762,7 +760,7 @@ function drawShape(node: SVGNode, style: InheritedStyle, ctx: RenderCtx): void {
       for (let i = 0; i < polylines.length; i++) {
         const sp = polylines[i]!
         const dev = transformPoly(sp.points, finalT)
-        strokePolylines(ctx.fb, [dev], strokePaint, strokeStyle, sp.closed)
+        strokePolylines(ctx.fb, [dev], strokePaint, strokeStyle, sp.closed, ctx.clip)
       }
     }
     else {
@@ -770,7 +768,7 @@ function drawShape(node: SVGNode, style: InheritedStyle, ctx: RenderCtx): void {
       if (lp.polys.length > 0) {
         const devPolys = new Array<number[]>(lp.polys.length)
         for (let i = 0; i < lp.polys.length; i++) devPolys[i] = transformPoly(lp.polys[i]!, finalT)
-        strokePolylines(ctx.fb, devPolys, strokePaint, strokeStyle, lp.closed)
+        strokePolylines(ctx.fb, devPolys, strokePaint, strokeStyle, lp.closed, ctx.clip)
       }
     }
   }
@@ -815,6 +813,73 @@ function nodeUserBBox(node: SVGNode, tolerance: number, resolver: FontResolver |
   return polysBBox(shapeToPolys(node, tolerance, resolver))
 }
 
+/** Draw a node or group whose clip and mask have been dealt with. */
+function drawContents(node: SVGNode, style: InheritedStyle, ctx: RenderCtx): void {
+  if (node.tag === 'svg' || node.tag === 'g') {
+    const children = node.children
+    for (let i = 0; i < children.length; i++) renderNode(children[i]!, style, ctx)
+  }
+  else if (node.tag === 'image') {
+    // Its pixels are sampled straight into the framebuffer, not turned into polygons.
+    drawImage(node, style, ctx)
+  }
+  else {
+    drawShape(node, style, ctx)
+  }
+}
+
+/** Where a clip path that is one upright, plain rectangle lies in device pixels, or null for any other clip. */
+function clipRectangle(clip: SVGClipPath | undefined, style: InheritedStyle, ctx: RenderCtx): PixelRect | null {
+  const rect = clip?.units === 'userSpaceOnUse' && clip.children.length === 1 ? clip.children[0]! : null
+  if (!rect || rect.tag !== 'rect' || rect.rx || rect.ry || rect.opacity != null || rect.fillOpacity != null || rect.fill !== undefined || rect.stroke || rect.clipPath || rect.mask)
+    return null
+  const [a, b, c, d, tx, ty] = multiply(ctx.rootTransform, rect.transform ? multiply(style.transform, rect.transform) : style.transform)
+  if (b !== 0 || c !== 0)
+    return null
+  const xs = [a * rect.x + tx, a * (rect.x + rect.width) + tx]
+  const ys = [d * rect.y + ty, d * (rect.y + rect.height) + ty]
+  return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }
+}
+
+function intersect(a: PixelRect, b: PixelRect): PixelRect {
+  return { x0: Math.max(a.x0, b.x0), y0: Math.max(a.y0, b.y0), x1: Math.min(a.x1, b.x1), y1: Math.min(a.y1, b.y1) }
+}
+
+/**
+ * Render a node (or group) with a clip-path, a mask or a group opacity.
+ *
+ * A clip that is a plain rectangle, as map tiles and nested viewports use,
+ * needs no buffer: the pixels it covers whole are drawn in place, and only the
+ * rows and columns its edges cut through go through a layer of their own size.
+ */
+function renderLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, clipId: string | null, maskId: string | null, layerOpacity = 1): void {
+  const rect = clipId ? clipRectangle(ctx.defs.clipPaths.get(clipId), style, ctx) : null
+  if (!rect) {
+    drawLayer(node, style, ctx, ctx.clip, clipId, maskId, layerOpacity)
+    return
+  }
+
+  const outer = intersect(ctx.clip, { x0: Math.floor(rect.x0), y0: Math.floor(rect.y0), x1: Math.ceil(rect.x1), y1: Math.ceil(rect.y1) })
+  if (maskId || layerOpacity < 1) {
+    drawLayer(node, style, ctx, outer, clipId, maskId, layerOpacity)
+    return
+  }
+
+  const inner = intersect(ctx.clip, { x0: Math.ceil(rect.x0), y0: Math.ceil(rect.y0), x1: Math.floor(rect.x1), y1: Math.floor(rect.y1) })
+  if (inner.x0 >= inner.x1 || inner.y0 >= inner.y1) {
+    drawLayer(node, style, ctx, outer, clipId, null, 1)
+    return
+  }
+  drawContents(node, { ...style, clipPath: undefined, mask: undefined, opacity: 1 }, { ...ctx, clip: inner })
+  for (const edge of [
+    { ...outer, y1: inner.y0 },
+    { ...outer, y0: inner.y1 },
+    { ...inner, x0: outer.x0, x1: inner.x0 },
+    { ...inner, x0: inner.x1, x1: outer.x1 },
+  ])
+    drawLayer(node, style, ctx, edge, clipId, null, 1)
+}
+
 /**
  * Render a node (or group) into a transparent offscreen buffer, then mask
  * by clip-path and/or mask refs, then composite back into the main fb.
@@ -822,22 +887,27 @@ function nodeUserBBox(node: SVGNode, tolerance: number, resolver: FontResolver |
  * Honours `clipPathUnits` and `maskUnits`/`maskContentUnits`: when set to
  * `objectBoundingBox`, the clip/mask coordinate system is the unit square
  * mapped onto the target element's user-space bbox.
+ *
+ * The buffer covers `region` only, in whole pixels of `ctx.fb`.
  */
-function renderLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, clipId: string | null, maskId: string | null, layerOpacity = 1): void {
-  const offscreen = createFramebuffer(ctx.fb.width, ctx.fb.height, { r: 0, g: 0, b: 0, a: 0 })
-  const layerCtx: RenderCtx = { ...ctx, fb: offscreen }
+function drawLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, region: PixelRect, clipId: string | null, maskId: string | null, layerOpacity: number): void {
+  const width = region.x1 - region.x0
+  const height = region.y1 - region.y0
+  if (width <= 0 || height <= 0) return
+  const buffer = (): Framebuffer => createFramebuffer(width, height, { r: 0, g: 0, b: 0, a: 0 })
+  const offscreen = buffer()
+  const layerCtx: RenderCtx = {
+    ...ctx,
+    fb: offscreen,
+    clip: { x0: 0, y0: 0, x1: width, y1: height },
+    rootTransform: multiply([1, 0, 0, 1, -region.x0, -region.y0], ctx.rootTransform),
+  }
   // Strip clip-path/mask from the inner style so the recursive draw doesn't
   // re-enter renderLayer ad infinitum. Reset opacity to 1 — the layer itself
   // will be alpha-modulated by `layerOpacity` after compositing.
   const innerStyle: InheritedStyle = { ...style, clipPath: undefined, mask: undefined, opacity: 1 }
 
-  if (node.tag === 'svg' || node.tag === 'g') {
-    const children = node.children
-    for (let i = 0; i < children.length; i++) renderNode(children[i]!, innerStyle, layerCtx)
-  }
-  else {
-    drawShape(node, innerStyle, layerCtx)
-  }
+  drawContents(node, innerStyle, layerCtx)
 
   // Compute the target's user-space bbox once for objectBoundingBox lookups.
   let targetBBox: { x: number, y: number, width: number, height: number } | null = null
@@ -849,11 +919,11 @@ function renderLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, clipI
   if (clipId) {
     const clip = ctx.defs.clipPaths.get(clipId)
     if (clip) {
-      const mask = createFramebuffer(ctx.fb.width, ctx.fb.height, { r: 0, g: 0, b: 0, a: 0 })
-      const maskCtx: RenderCtx = { ...ctx, fb: mask }
+      const mask = buffer()
+      const maskCtx: RenderCtx = { ...layerCtx, fb: mask }
       // For objectBoundingBox, prepend a transform that maps the unit square
       // onto the target element's user-space bbox.
-      let clipStyle: InheritedStyle = { ...innerStyle, fill: { r: 255, g: 255, b: 255, a: 255 }, stroke: null }
+      let clipStyle: InheritedStyle = { ...innerStyle, fill: { r: 255, g: 255, b: 255, a: 255 }, fillRef: null, stroke: null, strokeRef: null }
       if (clip.units === 'objectBoundingBox') {
         const bb = ensureBBox()
         const t: Matrix = [bb.width, 0, 0, bb.height, bb.x, bb.y]
@@ -867,8 +937,8 @@ function renderLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, clipI
   if (maskId) {
     const mask = ctx.defs.masks.get(maskId)
     if (mask) {
-      const maskFb = createFramebuffer(ctx.fb.width, ctx.fb.height, { r: 0, g: 0, b: 0, a: 0 })
-      const maskCtx: RenderCtx = { ...ctx, fb: maskFb }
+      const maskFb = buffer()
+      const maskCtx: RenderCtx = { ...layerCtx, fb: maskFb }
       let maskStyle: InheritedStyle = innerStyle
       if (mask.contentUnits === 'objectBoundingBox') {
         const bb = ensureBBox()
@@ -889,10 +959,10 @@ function renderLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, clipI
         // Region in mask units. For objectBoundingBox, the bbox transform is
         // already applied via finalT below; for userSpaceOnUse, transform via
         // rootTransform.
-        let regionT: Matrix = ctx.rootTransform
+        let regionT: Matrix = layerCtx.rootTransform
         if (mask.units === 'objectBoundingBox') {
           const bb = ensureBBox()
-          regionT = multiply(ctx.rootTransform, [bb.width, 0, 0, bb.height, bb.x, bb.y])
+          regionT = multiply(layerCtx.rootTransform, [bb.width, 0, 0, bb.height, bb.x, bb.y])
         }
         clipFramebufferToRect(maskFb, regionT, mx, my, mw, mh)
       }
@@ -914,7 +984,7 @@ function renderLayer(node: SVGNode, style: InheritedStyle, ctx: RenderCtx, clipI
     }
   }
 
-  compositeOver(ctx.fb, offscreen)
+  compositeOver(ctx.fb, offscreen, region.x0, region.y0)
 }
 
 /**
@@ -972,6 +1042,7 @@ export function rasterize(root: SVGRoot, opts: RenderOptions = {}): Framebuffer 
 
   const ctx: RenderCtx = {
     fb,
+    clip: { x0: 0, y0: 0, x1: width, y1: height },
     rootTransform: root2dev,
     tolerance: opts.tolerance ?? config.tolerance,
     toleranceInPixels: opts.tolerance === undefined,
