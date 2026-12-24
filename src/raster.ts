@@ -18,6 +18,33 @@ export interface Framebuffer {
   data: Uint8Array
 }
 
+/** The device pixels a shape may touch: `x0 <= x < x1`, `y0 <= y < y1`, whole numbers inside the framebuffer. */
+export interface PixelRect {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+/**
+ * Whether no part of a contour, widened by `margin`, can touch `area`.
+ *
+ * A closed contour that lies wholly on one side of the area crosses each
+ * scanline an even number of times there, with the windings summing to zero, so
+ * leaving it out changes neither fill rule inside the area.
+ */
+function isOutside(poly: number[], area: PixelRect, margin: number): boolean {
+  let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity
+  for (let i = 0; i < poly.length; i += 2) {
+    const x = poly[i]!, y = poly[i + 1]!
+    if (x < xMin) xMin = x
+    if (x > xMax) xMax = x
+    if (y < yMin) yMin = y
+    if (y > yMax) yMax = y
+  }
+  return xMax + margin < area.x0 || xMin - margin > area.x1 || yMax + margin < area.y0 || yMin - margin > area.y1
+}
+
 /** Sample-able paint source: either a solid colour or a per-pixel function. */
 export type Paint = RGBA | { sample: (xDev: number, yDev: number) => RGBA }
 
@@ -109,6 +136,8 @@ function blendPixel(fb: Framebuffer, x: number, y: number, color: RGBA, coverage
  *
  * `paint` may be a solid `RGBA` colour or a `{ sample(x, y): RGBA }` source
  * (e.g. a gradient evaluated per pixel).
+ *
+ * `clip` limits the pixels that are written; it defaults to the framebuffer.
  */
 // Module-level scratch buffers reused across fillPolygons calls. The
 // rasterizer is hot — every shape allocates these on the order of
@@ -124,8 +153,9 @@ export function fillPolygons(
   polys: number[][],
   paint: Paint,
   fillRule: 'nonzero' | 'evenodd' = 'nonzero',
+  clip: PixelRect = { x0: 0, y0: 0, x1: fb.width, y1: fb.height },
 ): void {
-  if (polys.length === 0) return
+  if (polys.length === 0 || clip.x0 >= clip.x1 || clip.y0 >= clip.y1) return
   const solid = isSolid(paint) ? paint : null
   if (solid && solid.a === 0) return
 
@@ -134,6 +164,9 @@ export function fillPolygons(
   const fbW = fb.width
   const fbH = fb.height
   const isEvenOdd = fillRule === 'evenodd'
+  const { x0: clipL, x1: clipR } = clip
+  const firstSub = clip.y0 * SAMPLES
+  const endSub = clip.y1 * SAMPLES
 
   // Reuse module-level scratch buffers. We grow them on demand and reuse
   // them — `buckets` and `dirtyRows` are reset via the dirty-row list at
@@ -160,6 +193,7 @@ export function fillPolygons(
   // Build edges directly into per-sample-line buckets.
   for (let pi = 0; pi < polys.length; pi++) {
     const poly = polys[pi]!
+    if (isOutside(poly, clip, 0)) continue
     const np = poly.length / 2
     for (let i = 0; i < np; i++) {
       const j = (i + 1) % np
@@ -177,20 +211,18 @@ export function fillPolygons(
         dxdy = (ax - bx) / (ay - by)
         winding = -1
       }
-      const yTopSub = Math.floor(yTop * SAMPLES)
-      const yBotSub = Math.ceil(yBot * SAMPLES)
+      // Only the sample lines inside the clip: a long edge may run far past it.
+      const yTopSub = Math.max(firstSub, Math.floor(yTop * SAMPLES))
+      const yBotSub = Math.min(endSub, Math.ceil(yBot * SAMPLES))
       for (let ys = yTopSub; ys < yBotSub; ys++) {
         const yReal = (ys + 0.5) / SAMPLES
         if (yReal < yTop || yReal >= yBot) continue
-        const targetRow = ys >= 0 ? (ys / SAMPLES) | 0 : Math.floor(ys / SAMPLES)
-        if (targetRow < 0 || targetRow >= fbH) continue
-        const sampleIdx = ((ys % SAMPLES) + SAMPLES) % SAMPLES
+        const targetRow = (ys / SAMPLES) | 0
         const x = xTop + dxdy * (yReal - yTop)
-        const bIdx = targetRow * SAMPLES + sampleIdx
-        let bucket = buckets[bIdx]
+        let bucket = buckets[ys]
         if (bucket === undefined) {
           bucket = []
-          buckets[bIdx] = bucket
+          buckets[ys] = bucket
         }
         bucket.push(x, winding)
         if (rowSeen[targetRow] === 0) {
@@ -237,9 +269,9 @@ export function fillPolygons(
         const cw = list[i + 1]!
         if (prevInside) {
           let a = prev
-          if (a < 0) a = 0
+          if (a < clipL) a = clipL
           let b = cx
-          if (b > fbW) b = fbW
+          if (b > clipR) b = clipR
           if (b > a) {
             const xa = a | 0
             const xb = b | 0
@@ -263,7 +295,7 @@ export function fillPolygons(
     }
 
     if (maxPx >= 0) {
-      if (maxPx >= fbW) maxPx = fbW - 1
+      if (maxPx >= clipR) maxPx = clipR - 1
       const fbData = fb.data
       const rowBase = row * fbW * 4
 
@@ -773,6 +805,7 @@ export function strokePolylines(
   paint: Paint,
   style: number | StrokeStyle,
   closed: boolean,
+  clip: PixelRect = { x0: 0, y0: 0, x1: fb.width, y1: fb.height },
 ): void {
   const st: StrokeStyle = typeof style === 'number'
     ? { ...DEFAULT_STROKE, width: style }
@@ -780,9 +813,13 @@ export function strokePolylines(
   if (st.width <= 0) return
   if (isSolid(paint) && paint.a === 0) return
 
+  // The furthest a join or a square cap reaches from the line it belongs to.
+  const reach = st.width / 2 * Math.max(Math.SQRT2, st.join === 'miter' ? st.miterLimit : 1)
+
   // Apply dash subdivision per polyline first.
   const subpaths: Array<{ poly: number[], closed: boolean }> = []
   for (const poly of polys) {
+    if (isOutside(poly, clip, reach)) continue
     if (st.dashArray.length > 0) {
       for (const sp of dashedSubpaths(poly, st.dashArray, st.dashOffset, closed)) {
         // Dashes always render as open subpaths (each dash has its own caps).
@@ -799,5 +836,5 @@ export function strokePolylines(
   for (const sp of subpaths) {
     for (const o of strokeOutline(sp.poly, st, sp.closed)) outlines.push(o)
   }
-  fillPolygons(fb, outlines, paint)
+  fillPolygons(fb, outlines, paint, 'nonzero', clip)
 }
